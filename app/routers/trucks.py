@@ -252,10 +252,12 @@ async def register_truck(
 async def list_trucks(current_user: dict = Depends(get_current_user)):
     is_admin = current_user.get("is_admin")
     rows = store.search_trucks(is_admin, current_user["id"], {}, tenant_id=scope_tenant(current_user))
+    # 全台の掲載状態をまとめて取得（1台ずつだと台数×2回のDB往復になり一覧が非常に遅かった）
+    states = store.get_truck_platform_states_bulk([t["id"] for t in rows])
     items = ""
     for t in rows:
-        tb = _STATE_BADGE[store.get_truck_platform_state(t["id"], "trabox")]
-        wk = _STATE_BADGE[store.get_truck_platform_state(t["id"], "webkit")]
+        tb = _STATE_BADGE[states[t["id"]]["trabox"]]
+        wk = _STATE_BADGE[states[t["id"]]["webkit"]]
         items += f"""<tr class="border-b hover:bg-gray-50">
           <td class="px-3 py-2 font-mono">{t['id']}</td>
           <td class="px-3 py-2">{esc(t.get('vacant_date',''))} {esc(t.get('vacant_time',''))}</td>

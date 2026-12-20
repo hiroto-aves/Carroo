@@ -30,16 +30,70 @@ _client = None
 
 
 def _db():
-    """Firestore クライアント（遅延初期化・シングルトン）"""
+    """Firestore クライアント（遅延初期化・シングルトン）
+
+    接続先データベースは環境変数 FIRESTORE_DATABASE で指定（未設定なら "(default)"）。
+    🔴 2026-12-20: (default) DB は us-central1（米国）にあり、東京の Cloud Run から
+       1クエリごとに太平洋を往復して画面表示が数秒〜数十秒かかっていたため、
+       asia-northeast1（東京）に作成した名前付きDBへ移行した。本番は
+       FIRESTORE_DATABASE=tokyo を Cloud Run の環境変数で指定している。
+    """
     global _client
     if _client is None:
         from google.cloud import firestore
         project = os.getenv("GCP_PROJECT_ID") or os.getenv(
             "GOOGLE_CLOUD_PROJECT", "carroo-test")
-        _client = firestore.Client(project=project)
-        logger.info(f"[Store] Firestore 接続: project={project} "
+        database = os.getenv("FIRESTORE_DATABASE") or "(default)"
+        _client = firestore.Client(project=project, database=database)
+        logger.info(f"[Store] Firestore 接続: project={project} database={database} "
                     f"emulator={os.getenv('FIRESTORE_EMULATOR_HOST', '本番')}")
     return _client
+
+
+def _stream_where_in(collection: str, field: str, values: List[Any]):
+    """field IN values のドキュメントをまとめて取得する（N+1 クエリ回避用）。
+
+    Firestore の 'in' フィルタは最大30件なので30件ずつに分けて問い合わせる。
+    1件ずつ where(==) を投げると件数分だけDB往復が発生し、一覧画面が極端に遅くなる。
+    """
+    vals = list(dict.fromkeys(values))  # 重複除去（順序維持）
+    if not vals:
+        return []
+    col = _db().collection(collection)
+    docs = []
+    for i in range(0, len(vals), 30):
+        docs.extend(col.where(field, "in", vals[i:i + 30]).stream())
+    return docs
+
+
+def _state_from_event(d: Optional[Dict[str, Any]]) -> str:
+    """投稿履歴の最新イベント1件から live/deleted/working/error/none を判定する。
+    get_platform_state / get_truck_platform_state / *_bulk 共通の判定ルール。"""
+    if not d:
+        return "none"
+    if d.get("status") == "pending":
+        return "working"
+    if d.get("status") == "error":
+        return "error"
+    return "deleted" if d.get("action") == "delete" else "live"
+
+
+def _latest_states_bulk(collection: str, id_field: str,
+                        ids: List[int]) -> Dict[int, Dict[str, str]]:
+    """複数ID分のプラットフォーム別状態をまとめて判定する（荷物・空車共通）。
+    (id, platform) ごとに履歴ドキュメントIDが最大＝最新のイベントを採用する。
+    戻り値: {id: {"trabox": state, "webkit": state}}"""
+    ids = [int(i) for i in ids]
+    latest: Dict[tuple, Dict[str, Any]] = {}
+    for s in _stream_where_in(collection, id_field, ids):
+        d = s.to_dict() or {}
+        key = (d.get(id_field), d.get("platform"))
+        if key not in latest or int(s.id) > latest[key]["_id"]:
+            d["_id"] = int(s.id)
+            latest[key] = d
+    return {i: {"trabox": _state_from_event(latest.get((i, "trabox"))),
+                "webkit": _state_from_event(latest.get((i, "webkit")))}
+            for i in ids}
 
 
 def _now() -> str:
@@ -150,9 +204,12 @@ def resolve_dead_letter(did: int, note: str = None) -> None:
 
 
 def count_dead_letters(user_id: int = None) -> int:
-    """未解決のDLQ件数（バッジ用）。user_id 指定でその本人分のみ。"""
+    """未解決のDLQ件数（バッジ用）。user_id 指定でその本人分のみ。
+    本人分はクエリで絞り込み、コレクション全件の読み込みを避ける。"""
     n = 0
-    for s in _db().collection("dead_letter").stream():
+    col = _db().collection("dead_letter")
+    docs = col.where("user_id", "==", int(user_id)).stream() if user_id is not None else col.stream()
+    for s in docs:
         d = s.to_dict() or {}
         if d.get("resolved"):
             continue
@@ -435,12 +492,22 @@ def search_cases(is_admin: bool, user_id: int, filters: Dict[str, Any],
         if not _tenant_match(d, tenant_id):
             continue
         rows.append(d)
+    # q_user は上のクエリで処理済み（一般ユーザーは従来どおり無視）なので Python 側では外す
+    return filter_cases(rows, {k: v for k, v in filters.items() if k != "q_user"})
 
+
+def filter_cases(rows: List[Dict[str, Any]], filters: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """search_cases の Python 側フィルタ＋並べ替え（登録日の新しい順）。
+    取得済みの案件リストに適用できるよう切り出した（一覧画面で案件を1回だけ読むため）。
+    q_user 指定時はそのユーザーの案件に限定（search_cases ではクエリで絞っていたもの）。"""
     df, dt = filters.get("date_from"), filters.get("date_to")
     pick, drop = filters.get("pick"), filters.get("drop")
     veh, reg = filters.get("vehicle"), filters.get("registrant")
+    q_user = filters.get("q_user")
 
     def keep(c):
+        if q_user and int(c.get("user_id") or 0) != int(q_user):
+            return False
         pd = c.get("pickup_date") or ""
         if df and pd < df:
             return False
@@ -545,39 +612,24 @@ def get_platform_states_bulk(case_ids: List[int]) -> Dict[int, Dict[str, str]]:
     Python 側で最新イベントを判定する。
     戻り値: {case_id: {"trabox": state, "webkit": state}}
     """
-    ids = [int(c) for c in case_ids]
-    if not ids:
-        return {}
-    col = _db().collection("posting_history")
-    docs = []
-    for i in range(0, len(ids), 30):  # Firestore の in は最大30件
-        chunk = ids[i:i + 30]
-        docs.extend(col.where("case_id", "in", chunk).stream())
-    # (case_id, platform) ごとに最新（id最大）の1件を選ぶ
-    latest: Dict[tuple, Dict[str, Any]] = {}
-    for s in docs:
-        d = s.to_dict() or {}
-        key = (d.get("case_id"), d.get("platform"))
-        if key not in latest or int(s.id) > latest[key]["_id"]:
-            d["_id"] = int(s.id)
-            latest[key] = d
+    return _latest_states_bulk("posting_history", "case_id", case_ids)
 
-    def _state(d):
-        if not d:
-            return "none"
-        if d.get("status") == "pending":
-            return "working"
-        if d.get("status") == "error":
-            return "error"
-        return "deleted" if d.get("action") == "delete" else "live"
 
-    out = {}
-    for cid in ids:
-        out[cid] = {
-            "trabox": _state(latest.get((cid, "trabox"))),
-            "webkit": _state(latest.get((cid, "webkit"))),
-        }
-    return out
+def platform_summary_from_history(hist: List[Dict[str, Any]], platform: str) -> Dict[str, str]:
+    """list_posting_history() の結果（1回の取得）から、指定プラットフォームの
+    状態と現在有効な荷物番号を求める（案件管理画面用）。
+    get_platform_state + get_active_baggage_no を個別に呼ぶと同じ案件の履歴を
+    プラットフォームごとに何度も読むため、1回読んだ履歴を使い回す。判定ルールは両関数と同一:
+      - state     : 履歴ID最大（最新）のイベントから判定
+      - baggage_no: status=success かつ action が register/update で番号ありのうち posted_at 最新
+    """
+    rows = [h for h in hist if h.get("platform") == platform]
+    latest = max(rows, key=lambda h: int(h["id"])) if rows else None
+    ok = [h for h in rows if h.get("status") == "success"
+          and h.get("action") in ("register", "update") and h.get("baggage_no")]
+    ok.sort(key=lambda h: h.get("posted_at", ""), reverse=True)
+    return {"state": _state_from_event(latest),
+            "baggage_no": ok[0]["baggage_no"] if ok else ""}
 
 
 def list_posting_history(case_id: int) -> List[Dict[str, Any]]:
@@ -875,6 +927,14 @@ def get_truck_platform_state(truck_id: int, platform: str) -> str:
     return "deleted" if d.get("action") == "delete" else "live"
 
 
+def get_truck_platform_states_bulk(truck_ids: List[int]) -> Dict[int, Dict[str, str]]:
+    """複数空車分の状態をまとめて判定（空車一覧・ダッシュボード・定期登録一覧用）。
+    get_truck_platform_state を台数×2回ループすると一覧表示だけで100回超の
+    DB往復になっていたため、'in' フィルタでまとめて取得する。判定ルールは同一。
+    戻り値: {truck_id: {"trabox": state, "webkit": state}}"""
+    return _latest_states_bulk("truck_posting_history", "truck_id", truck_ids)
+
+
 def list_truck_history(truck_id: int) -> List[Dict[str, Any]]:
     col = _db().collection("truck_posting_history")
     rows = []
@@ -986,34 +1046,30 @@ def set_contract_status(case_id: int, user_id: int, contract_status: str) -> boo
     return True
 
 
-def _live_case_ids(case_ids: set) -> set:
-    """現在「掲載中」の case_id 集合。posting_history を1回走査し、各
-    (case_id, platform) の最新イベントが register/update の success なら掲載中とみなす。"""
+def _live_case_ids(case_ids: set, states: Dict[int, Dict[str, str]] = None) -> set:
+    """現在「掲載中」の case_id 集合。各 (case_id, platform) の最新イベントが
+    register/update の success（= _state_from_event で "live"）なら掲載中とみなす。
+    以前は posting_history を全件走査していた（履歴は増え続けるため年々遅くなる）。
+    対象案件分だけ 'in' フィルタで取得する get_platform_states_bulk に置き換えた。
+    states に取得済みの結果を渡せば DB を読まない。"""
     if not case_ids:
         return set()
-    latest = {}  # (case_id, platform) -> (history_id, action, status)
-    for s in _db().collection("posting_history").stream():
-        d = s.to_dict()
-        cid = d.get("case_id")
-        if cid not in case_ids:
-            continue
-        key = (cid, d.get("platform"))
-        hid = int(s.id)
-        if key not in latest or hid > latest[key][0]:
-            latest[key] = (hid, d.get("action"), d.get("status"))
-    live = set()
-    for (cid, _p), (_h, act, stt) in latest.items():
-        if act in ("register", "update") and stt == "success":
-            live.add(cid)
-    return live
+    if states is None:
+        states = get_platform_states_bulk(list(case_ids))
+    return {cid for cid in case_ids
+            if "live" in (states.get(cid) or {}).values()}
 
 
 def dashboard_stats(is_admin: bool, user_id: int,
                     date_from: str = None, date_to: str = None,
-                    tenant_id=None) -> Dict[str, Any]:
+                    tenant_id=None, cases: List[Dict[str, Any]] = None,
+                    states: Dict[int, Dict[str, str]] = None) -> Dict[str, Any]:
     """ダッシュボード統計。date_from/date_to（YYYY-MM-DD）で登録日を期間フィルタ。
-    掲載中件数(live)は期間に関係ない現在スナップショット（未成約で掲載継続中）。"""
-    cases = search_cases(is_admin, user_id, {}, tenant_id=tenant_id)
+    掲載中件数(live)は期間に関係ない現在スナップショット（未成約で掲載継続中）。
+    cases / states に取得済みの値を渡すと再取得しない（ダッシュボードで
+    同じ案件一覧・掲載状態を何度も読まないため）。"""
+    if cases is None:
+        cases = search_cases(is_admin, user_id, {}, tenant_id=tenant_id)
 
     def _in_period(c):
         d = (c.get("created_at", "") or "")[:10]
@@ -1032,7 +1088,7 @@ def dashboard_stats(is_admin: bool, user_id: int,
 
     # 掲載中（現在スナップショット）: 掲載継続中かつ未成約/未不成立
     all_ids = {int(c["id"]) for c in cases}
-    live_ids = _live_case_ids(all_ids)
+    live_ids = _live_case_ids(all_ids, states)
     by_id = {int(c["id"]): c for c in cases}
     live = sum(1 for cid in live_ids
                if by_id.get(cid, {}).get("contract_status") not in ("成約", "不成立"))

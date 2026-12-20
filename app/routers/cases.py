@@ -1037,9 +1037,12 @@ async def case_manage_page(case_id: int, access_token: Optional[str] = Cookie(No
     }
     cards = ""
     active_platforms = []
+    # 投稿履歴は1回だけ取得し、各プラットフォームの状態・荷物番号・下の履歴表示で使い回す
+    # （以前は状態2回＋番号2回＋履歴1回の計5回、同じ案件の履歴を別々に問い合わせていた）
+    hist = store.list_posting_history(case_id)
     for p, dot in (("trabox", "#16a34a"), ("webkit", "#7c3aed")):
-        st = get_platform_state(case_id, p)
-        no = get_active_baggage_no(case_id, p)
+        _sum = store.platform_summary_from_history(hist, p)
+        st, no = _sum["state"], _sum["baggage_no"]
         if st in ("live", "working"):
             active_platforms.append(p)
         badge_txt, badge_cls = STATE[st]
@@ -1066,8 +1069,7 @@ async def case_manage_page(case_id: int, access_token: Optional[str] = Cookie(No
           <div class="flex gap-2 mt-1">{actions}</div>
         </div>'''
 
-    # 履歴タイムライン（Firestore）
-    hist = store.list_posting_history(case_id)
+    # 履歴タイムライン（Firestore。上で取得済みの hist を使用）
     ACT = {"register": ("登録", "text-green-700 bg-green-50 border-green-200"),
            "update": ("変更", "text-blue-700 bg-blue-50 border-blue-200"),
            "delete": ("削除", "text-red-700 bg-red-50 border-red-200")}
@@ -1248,10 +1250,11 @@ async def case_group_page(group_id: int, current_user: dict = Depends(get_curren
               "deleted": ("取下げ", "text-gray-500 bg-gray-100"),
               "none": ("—", "text-gray-400 bg-gray-50")}
     rows = ""
+    states = store.get_platform_states_bulk([c["id"] for c in cases])  # まとめて取得（N+1回避）
     for c in cases:
         cid = c["id"]
-        tb = _badge[store.get_platform_state(cid, "trabox")]
-        wk = _badge[store.get_platform_state(cid, "webkit")]
+        tb = _badge[states[cid]["trabox"]]
+        wk = _badge[states[cid]["webkit"]]
         ex = c.get("extras") or {}
         rows += (f'<tr class="border-b"><td class="px-3 py-2 font-mono">{cid}</td>'
                  f'<td class="px-3 py-2">{esc(c.get("pickup_date",""))} {esc(c.get("pickup_time",""))} 積 → '
@@ -1296,13 +1299,14 @@ async def case_group_cancel(group_id: int, keep: Optional[int] = Form(None),
     if not cases:
         raise HTTPException(status_code=404, detail="グループが見つかりません")
     cancelled = 0
+    states = store.get_platform_states_bulk([c["id"] for c in cases])  # まとめて取得（N+1回避）
     for c in cases:
         cid = c["id"]
         if keep is not None and int(cid) == int(keep):
             continue
         # 現在 live/error のプラットフォームだけ取り下げる
         plats = [p for p in ("trabox", "webkit")
-                 if store.get_platform_state(cid, p) in ("live", "error")]
+                 if states[cid][p] in ("live", "error")]
         if not plats:
             continue
         for p in plats:

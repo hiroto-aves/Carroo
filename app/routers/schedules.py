@@ -357,6 +357,8 @@ async def schedules_history(current_user: dict = Depends(_require_feature),
     if not is_admin:
         trucks = [t for t in trucks if t.get("user_id") == uid]
     trucks.sort(key=lambda t: t["id"], reverse=True)
+    # 掲載状態をまとめて取得（1台ずつだと最大600回のDB往復になっていた）
+    tstates = store.get_truck_platform_states_bulk([t["id"] for t in trucks])
     ql = (q or "").strip().lower()
     rows = ""
     shown = 0
@@ -371,8 +373,8 @@ async def schedules_history(current_user: dict = Depends(_require_feature),
         shown += 1
         if shown > 300:
             continue
-        tb = _STATE.get(store.get_truck_platform_state(tid, "trabox"), "—")
-        wk = _STATE.get(store.get_truck_platform_state(tid, "webkit"), "—")
+        tb = _STATE.get(tstates[tid]["trabox"], "—")
+        wk = _STATE.get(tstates[tid]["webkit"], "—")
         sid = t.get("schedule_id")
         re_btn = (f'<a class="btn ghost" style="padding:4px 10px;font-size:12px;margin-left:6px" '
                   f'href="/schedules/register?from={sid}">定期ルールとして再登録</a>' if can_re and sid else "")
@@ -417,10 +419,12 @@ def _takedown_schedule_listings(schedule_id: int, user_id: int) -> int:
     取り下げタスクを投入した空車の件数を返す。"""
     from app.services.cloud_tasks import get_task_client
     n = 0
-    for t in store.list_trucks_by_schedule(schedule_id):
+    trucks = store.list_trucks_by_schedule(schedule_id)
+    tstates = store.get_truck_platform_states_bulk([t["id"] for t in trucks])  # まとめて取得
+    for t in trucks:
         tid = t["id"]
         plats = [p for p in ("trabox", "webkit")
-                 if store.get_truck_platform_state(tid, p) == "live"]
+                 if tstates[tid][p] == "live"]
         if not plats:
             continue
         for p in plats:

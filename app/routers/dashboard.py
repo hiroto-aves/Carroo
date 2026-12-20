@@ -86,10 +86,11 @@ def _truck_dashboard(current_user: dict, store):
     trucks = store.search_trucks(is_admin, user_id, {}, tenant_id=scope_tenant(current_user))
     live_trucks = 0
     trows = ""
+    # 表示する12台分の掲載状態を1回でまとめて取得（1台ずつ問い合わせるとDB往復が24回になる）
+    tstates = store.get_truck_platform_states_bulk([t["id"] for t in trucks[:12]])
     for t in trucks[:12]:
-        tb = store.get_truck_platform_state(t["id"], "trabox")
-        wk = store.get_truck_platform_state(t["id"], "webkit")
-        is_live = "live" in (tb, wk)
+        _ts = tstates.get(t["id"], {})
+        is_live = "live" in (_ts.get("trabox"), _ts.get("webkit"))
         if is_live:
             live_trucks += 1
         chip = ('<span class="chip live">◐ 掲載中</span>' if is_live
@@ -105,6 +106,7 @@ def _truck_dashboard(current_user: dict, store):
 
     # ---- 空車定期登録一覧 ----
     sched_card = ""
+    rules = None
     if feature_enabled("recurring", current_user):
         from app.services import recurrence
         srows = ""
@@ -133,7 +135,7 @@ def _truck_dashboard(current_user: dict, store):
 <div class="stats" style="grid-template-columns:repeat(3,1fr)">
   <div class="cell"><div class="k">空車登録数</div><div class="v num">{len(trucks)}</div></div>
   <div class="cell"><div class="k">掲載中 <span class="sub">（現在）</span></div><div class="v num sig">{live_trucks}</div></div>
-  <div class="cell"><div class="k">定期登録</div><div class="v num">{store.list_schedules(is_admin, user_id, tenant_id=scope_tenant(current_user)).__len__() if feature_enabled('recurring', current_user) else '—'}</div></div>
+  <div class="cell"><div class="k">定期登録</div><div class="v num">{len(rules) if rules is not None else '—'}</div></div>
 </div>
 <div class="ledger">
   <div class="lhead"><span class="t">空車一覧</span><a class="a" href="/trucks/">すべて →</a></div>
@@ -180,17 +182,24 @@ async def dashboard(current_user: dict = Depends(get_current_user),
             return _truck_dashboard(current_user, store)
 
         d_from, d_to, period_label = _period_range(period, date_from, date_to)
+        # 案件一覧と掲載状態は1回ずつだけ取得し、統計・最近の案件の両方で使い回す。
+        # （以前は案件一覧を2回・投稿履歴を全件・さらに最近6件×2回を個別に問い合わせており、
+        #   米国DBとの往復が重なって表示に7秒以上かかっていた）
+        cases = store.search_cases(is_admin, user_id, {}, tenant_id=scope_tenant(current_user))
+        states = store.get_platform_states_bulk([c["id"] for c in cases])
         st = store.dashboard_stats(is_admin, user_id,
                                    date_from=d_from, date_to=d_to,
-                                   tenant_id=scope_tenant(current_user))
+                                   tenant_id=scope_tenant(current_user),
+                                   cases=cases, states=states)
 
-        # 進行中の経路（最近の案件を経路の線で表示）
+        # 進行中の経路（自分の最近の案件を経路の線で表示。cases は登録日の新しい順）
+        recent = [c for c in cases if int(c.get("user_id") or 0) == int(user_id)][:6]
         rows_html = ""
-        for c in store.recent_cases(user_id, 6):
+        for c in recent:
             cid = c["id"]
             ex = c.get("extras") or {}
             cs = c.get("contract_status")
-            live = any(store.get_platform_state(cid, p) == "live" for p in ("trabox", "webkit"))
+            live = "live" in (states.get(cid) or {}).values()
             if cs == "成約":
                 fill, w, chip, dcls, amb = "var(--signal)", 100, '<span class="chip met">🤝 成約</span>', " met", False
             elif cs == "不成立":
@@ -291,15 +300,17 @@ async def cases_list(
         if not visible:
             visible = list(DEFAULT_COLS)
 
-        # ---- 検索（store が user_id 取得後 Python でフィルタ） ----
-        rows = store.search_cases(is_admin, user_id, {
-            "q_user": q_user, "date_from": date_from, "date_to": date_to,
+        # ---- 検索 ----
+        # 絞り込み前の全件（自分の範囲）を1回だけ取得し、登録者名の候補と
+        # 絞り込み結果の両方をそこから作る（以前は案件コレクションを2回読んでいた）。
+        all_rows = store.search_cases(is_admin, user_id, {}, tenant_id=scope_tenant(current_user))
+        rows = store.filter_cases(all_rows, {
+            "q_user": q_user if is_admin else "", "date_from": date_from, "date_to": date_to,
             "pick": pick, "drop": drop, "vehicle": vehicle, "registrant": registrant,
-        }, tenant_id=scope_tenant(current_user))
-        # owner 表示用にユーザー名を引く（管理者のみ必要）
-        uname_by_id = {}
-        if is_admin:
-            uname_by_id = {u["id"]: u["username"] for u in store.list_users()}
+        })
+        # owner 表示用にユーザー名を引く（管理者のみ必要）。ユーザー一覧は1回だけ取得。
+        users = store.list_users() if is_admin else []
+        uname_by_id = {u["id"]: u["username"] for u in users}
         cases = rows  # dict のリスト
 
         # 一括削除チェックボックスの活性判定用: 両プラットフォームとも
@@ -311,12 +322,12 @@ async def cases_list(
 
         user_options = ""
         if is_admin:
-            for u in store.list_users():
+            for u in users:
                 sel = " selected" if str(u["id"]) == str(q_user) else ""
                 user_options += f'<option value="{u["id"]}"{sel}>{esc(u["username"])}</option>'
 
         # 登録者名の候補（アカウント内 / 管理者は全件）
-        reg_names = store.list_registrants(is_admin, user_id, tenant_id=scope_tenant(current_user))
+        reg_names = sorted({(c.get("contact_name") or "").strip() for c in all_rows} - {""})
         registrant_opts = '<option value="">すべて</option>' + "".join(
             f'<option value="{esc(n)}"{" selected" if n==registrant else ""}>{esc(n)}</option>' for n in reg_names)
 

@@ -210,8 +210,12 @@ def get_task_client() -> Union[GoogleCloudTasksClient, LocalTaskQueue]:
     in_emulator = bool(os.getenv("FIRESTORE_EMULATOR_HOST"))
 
     if gcp_project_id and not in_emulator:
-        logger.info("🌩️ Cloud Tasks クライアントを使用")
-        return GoogleCloudTasksClient(gcp_project_id)
+        # キューのリージョンは CLOUD_TASKS_LOCATION で指定（未設定は従来の us-central1）。
+        # 🔴 2026-12-20: 東京の Cloud Run から米国のキューへ投入すると投稿ボタンの応答に
+        #    太平洋往復が乗るため、asia-northeast1 に同設定の posting-queue を作成して移行。
+        region = os.getenv("CLOUD_TASKS_LOCATION") or "us-central1"
+        logger.info(f"🌩️ Cloud Tasks クライアントを使用 (region={region})")
+        return GoogleCloudTasksClient(gcp_project_id, region=region)
     else:
         logger.info("📋 ローカルタスクキューを使用")
         return LocalTaskQueue()
