@@ -82,30 +82,51 @@ _PWA_HEAD = (
     # このCSSは従来 ui_shell の CSS 内にしか無かった。荷物登録のような「独自HTMLテンプレ
     # （ui_shell を使わない）」ページではスピナーが無定義で回らなかったため、__busy と
     # 同じくここ（全ページ共通注入）に置く。ui_shell 側の定義と重複しても無害。
-    '<style>.spin{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.4);'
-    'border-top-color:#fff;border-radius:50%;animation:spin .6s linear infinite;vertical-align:-2px;margin-right:7px}'
+    # 🔴 2026-12-20: 色は currentColor（ボタンの文字色）基準。以前は白固定で、白・淡色背景の
+    #    ボタン（解決済み・不成立・掲載終了など）ではスピナーが白地に白で見えなかった。
+    #    color-mix 非対応ブラウザは1行目（3/4リング）にフォールバックする。
+    '<style>.spin{display:inline-block;width:14px;height:14px;border:2px solid currentColor;'
+    'border-right-color:transparent;border-color:color-mix(in srgb,currentColor 30%,transparent);'
+    'border-top-color:currentColor;border-radius:50%;animation:spin .6s linear infinite;vertical-align:-2px;margin-right:7px}'
     '@keyframes spin{to{transform:rotate(360deg)}}'
     'button.is-busy,.is-busy{opacity:.9;cursor:progress}'
     '@media(prefers-reduced-motion:reduce){.spin{animation:none}}</style>'
     '<script>if("serviceWorker"in navigator){navigator.serviceWorker.register("/static/sw.js").catch(function(){});}'
+    # ページ遷移の検知: 遷移中（beforeunload 発火後）はスピナーを消さない。
+    # 🔴 2026-12-20: 以前は「変更」「削除」など遷移する同期関数の直後に即 idle に戻していたため、
+    #    サーバー応答待ち（コールドスタート時は約8秒）の間スピナーが消え、二度押しの危険があった。
+    #    beforeunload は遷移開始から同期とは限らない（form.submit や Safari では数十ms遅れる。
+    #    実測で60ms以内）ため、__idle は150ms待ってから判定する。
+    #    ダウンロード等で遷移しなかった場合に備え、20秒後も残っていれば戻す。
+    #    「戻る」(bfcache)で表示されたページは押下中のまま凍結されているので pageshow で戻す。
+    'window.__leaving=false;'
+    'addEventListener("beforeunload",function(){window.__leaving=true;clearTimeout(window.__lvT);'
+    'window.__lvT=setTimeout(function(){window.__leaving=false;window.__idleAll();},20000);});'
+    'addEventListener("pageshow",function(e){if(e.persisted){window.__leaving=false;window.__idleAll();}});'
     # 送信ボタンの即時フィードバック（押した瞬間にスピナー＋無効化。二度押し防止）。
     # data-act ディスパッチャ・submit監視の両方がこれを使うため、先に定義する。
     'window.__busy=function(b){if(!b||b.dataset.busy)return;b.dataset.busy="1";b.dataset.lbl=b.innerHTML;'
     'b.disabled=true;b.classList.add("is-busy");'
     'b.innerHTML=\'<span class="spin"></span>\'+(b.getAttribute("data-busy-text")||"処理中…");};'
-    'window.__idle=function(b){if(!b||!b.dataset.busy)return;b.disabled=false;b.classList.remove("is-busy");'
+    'window.__idleNow=function(b){if(!b||!b.dataset.busy)return;b.disabled=false;b.classList.remove("is-busy");'
     'b.innerHTML=b.dataset.lbl;delete b.dataset.busy;};'
+    'window.__idleAll=function(){document.querySelectorAll("[data-busy]").forEach(window.__idleNow);};'
+    'window.__idle=function(b){setTimeout(function(){if(!window.__leaving)window.__idleNow(b);},150);};'
     'document.addEventListener("click",function(e){var el=e.target.closest("[data-act]");'
     'if(!el)return;var f=window[el.getAttribute("data-act")];if(typeof f!=="function")return;'
     'e.preventDefault();var a=[];try{a=JSON.parse(el.getAttribute("data-args")||"[]");}catch(_){}'
-    'window.__busy(el);var r;try{r=f.apply(null,a);}catch(err){window.__idle(el);throw err;}'
-    # f が Promise を返す(非同期処理)場合は完了時に自動で idle に戻す。
-    # 同期関数（confirm()キャンセルで早期returnする削除系など）は直後に idle に戻す
-    # （navigate/formsubmitが実際に走るケースはページ遷移でどのみちリセットされるため無害）。
+    'window.__busy(el);var r;try{r=f.apply(null,a);}catch(err){window.__idleNow(el);throw err;}'
+    # f が Promise を返す(非同期処理)場合は完了時に idle に戻す。同期関数は直後に戻す。
+    # どちらも __idle 経由なので、ページ遷移が始まっていればスピナーを出したままにする。
     'if(r&&typeof r.finally==="function"){r.finally(function(){window.__idle(el);});}'
     'else{window.__idle(el);}});'
+    # submit 監視: 実際に押されたボタン(e.submitter)にスピナーを出す。
+    # 🔴 2026-12-20: 以前は f.querySelector で「フォームDOM内の最初の送信ボタン」を探していたが、
+    #    閉じタグ崩れ等でボタンがフォームDOMの外にある（form 属性・パーサの関連付けで所属だけしている）
+    #    場合に見つからず、荷物登録の「案件を登録」でスピナーが出ていなかった。
+    #    Enter キー送信等で submitter が無い時は form.elements（DOM外の所属要素も含む）から探す。
     'document.addEventListener("submit",function(e){var f=e.target;if(!f||f.tagName!=="FORM")return;'
-    'var b=f.querySelector(\'button[type=submit],input[type=submit],button:not([type])\');'
+    'var b=e.submitter||[].find.call(f.elements,function(x){return x.type==="submit";});'
     'if(b){f.__busyBtn=b;window.__busy(b);}},true);</script>'
 )
 

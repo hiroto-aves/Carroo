@@ -215,6 +215,10 @@ def get_settings_html(
 
         // 表示設定（テーマ・トップページ内容）の保存
         document.getElementById('save-prefs').addEventListener('click', async () => {{
+            // 押下中スピナー（data-act/submit 以外の独自ボタンなので明示的に呼ぶ）。
+            // 成功時はリロードで遷移するため __idle は遷移を検知してスピナーを残す。
+            const btn = document.getElementById('save-prefs');
+            window.__busy(btn);
             const msg = document.getElementById('prefs-msg');
             const data = {{
                 theme: document.getElementById('pref-theme').value,
@@ -239,6 +243,8 @@ def get_settings_html(
                 msg.textContent = 'エラー: ' + err.message;
                 msg.className = 'mb-4 p-3 rounded-lg bg-red-50 text-red-700';
                 msg.classList.remove('hidden');
+            }} finally {{
+                window.__idle(btn);
             }}
         }});
     </script>

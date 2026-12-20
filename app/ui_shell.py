@@ -165,8 +165,11 @@ h1.pt{font-size:26px;margin:0 0 4px;letter-spacing:-.03em}
 .helpbox .help-body ul{margin:0;padding-left:18px}
 .helpbox .help-body b{color:var(--ink)}
 /* 送信ボタンのスピナー（押下即時フィードバック・二度押し防止） */
-.spin{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.4);
- border-top-color:#fff;border-radius:50%;animation:spin .6s linear infinite;vertical-align:-2px;margin-right:7px}
+/* 色はボタンの文字色(currentColor)基準。白固定だと白・淡色ボタンで見えなかった（2026-12-20）。
+   正の定義は main.py の _PWA_HEAD（全ページ注入・後勝ち）。ここは同内容を保持。 */
+.spin{display:inline-block;width:14px;height:14px;border:2px solid currentColor;
+ border-right-color:transparent;border-color:color-mix(in srgb,currentColor 30%,transparent);
+ border-top-color:currentColor;border-radius:50%;animation:spin .6s linear infinite;vertical-align:-2px;margin-right:7px}
 @keyframes spin{to{transform:rotate(360deg)}}
 button.is-busy,.is-busy{opacity:.9;cursor:progress}
 @media(prefers-reduced-motion:reduce){.spin{animation:none}}
