@@ -1,5 +1,40 @@
 # Progress Tracking - OneLogi-Post
 
+## 🆕 2026-12-20 GCPコスト削減（月約9,000円→数百円見込み）＋表示速度の大幅改善（rev carroo-00120〜00123）
+
+### 実装済みの機能
+- **原因**: 請求の約7,400円が「待機中サーバー代（Min Instance CPU/Memory）」。実処理は12円。
+  本番 `carroo`(東京) と、30日間アクセス0の残骸 `carroo`(us-central1) が両方 min-instances=1・2vCPU/2GiB で常時待機していた。
+- **残骸の削除**: us-central1 の `carroo` / `web-ui` / `poster`(Cloud Functions) と、その Artifact Registry・ソースバケットを削除
+  （web-ui/poster は脆弱性スキャンbotしかアクセスしていなかった）。
+- **N+1・全件走査の解消**（表示内容は新旧30画面でHTML完全一致を確認済み）:
+  - ダッシュボード: 案件一覧2回読み＋投稿履歴全件走査＋最近6件×2回の個別問い合わせ → 案件1回＋状態まとめ読み
+  - 空車一覧: 台数×2回（71台で142回）→ `get_truck_platform_states_bulk` で3回
+  - 定期登録履歴・グループ画面・一括取下げ: 同様にまとめ読み化
+  - 案件管理: 同じ案件の履歴を5回読み → 1回読んで `platform_summary_from_history` で使い回し
+  - 荷物一覧: 案件の二重読み・ユーザー一覧二重読みを解消（`store.filter_cases` を切り出し）
+  - `count_dead_letters`: 一般ユーザーは user_id で絞り込みクエリ化
+- **Firestore を東京へ移行**: `(default)`(us-central1) → 名前付きDB `tokyo`(asia-northeast1)。
+  export/import 後に734件を中身まで完全一致で照合。`FIRESTORE_DATABASE=tokyo` で切替。
+- **Cloud Tasks キューを東京へ**: asia-northeast1 に同設定の `posting-queue` を作成、`CLOUD_TASKS_LOCATION=asia-northeast1`。
+  テストタスクで東京キュー→Cloud Run の到達（200）を確認。
+- **min-instances 1→0**（常時待機なし）。アプリ起動処理は 3.3秒→0.76秒 に短縮。
+- **Artifact Registry クリーンアップポリシー**（直近5個のみ保持）、ソースバケットに30日で削除のライフサイクル。
+- **予算アラート**: 月2,000円（50%/100%/予測100%で通知）。
+- 計測（手元から本番データ・旧コード×米国DB → 新コード×東京DB）:
+  空車一覧(管理者) 29秒→0.3秒 / ダッシュボード 2〜3秒→0.3秒 / 案件管理 1.3秒→0.1秒
+  （本番ログ上の旧ダッシュボードは中央値7.4秒だった）
+- CLAUDE.md に「本番の実構成とコスト方針」節を追加（min-instances を戻さない・N+1禁止 等）。
+
+### 現在着手中のタスク
+- なし
+
+### 次にやるべきこと
+- 実運用でのページ速度・投稿（東京キュー経由）を本番ログで確認
+- 2027年1月の請求額を確認（`docs/オーナー作業TODO.md` に記載）
+- 1か月問題なければ、旧 `(default)` DB・us-central1 の停止中 `posting-queue`・移行バックアップ `gs://aves-carroo-fs-migration` を削除
+- （任意）案件管理画面の「投稿する」→『変更』画面に遷移する導線のUI整理（8/19の積み残し）
+
 ## 🆕 2026-08-19 案件変更時のupdate/register自動振り分け（rev carroo-00119-2wq）
 - 案件管理画面「投稿する」→「この内容で変更する」（/cases/{id}/update）が、掲載状態に
   関わらず常にupdateタスクを投げていたバグを修正（案件44で発覚: Trabox登録失敗＝未掲載

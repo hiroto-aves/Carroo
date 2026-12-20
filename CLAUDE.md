@@ -16,6 +16,22 @@
 - **`aves-carroo-production` 以外が表示された場合は、絶対にそのままデプロイ等を実行しない。** 先に `gcloud config configurations activate default` で切り替えるか、コマンドに `--project aves-carroo-production` を明示してから実行する。
 - 他プロジェクトの作業から続けてCarrooに戻ってきたセッションでは、特に見落としやすいので最初の1回は必ず確認する。
 
+## 🔴 本番の実構成とコスト方針【2026-12-20 改定・下の「デプロイメント環境」節より優先】
+
+利用者は1〜2人。**固定費を出さないこと**を最優先にする（2026-12 に常時待機サーバー代で月約9,000円かかっていたのを是正済み）。
+
+- **Cloud Run**: `carroo`（asia-northeast1）の1サービスのみ。Web UI と投稿ワーカー（/tasks/execute）を一体で提供。
+  - **min-instances = 0**（常時待機なし）、max-instances = 1、2 vCPU / 2GiB（Playwright用）。
+  - 🔴 **min-instances を 1 以上に戻さないこと**（2vCPU/2GiB を1台待機させるだけで月約3,700円）。コールドスタートは数秒。
+  - デプロイ: `gcloud run deploy carroo --source . --region asia-northeast1 --project aves-carroo-production --quiet`（既存の設定・環境変数は引き継がれる）
+- **Firestore**: 本番は東京の名前付きDB **`tokyo`**（asia-northeast1）。環境変数 `FIRESTORE_DATABASE=tokyo` で指定（`app/db/store.py` の `_db()`）。
+  - `(default)` DB は us-central1（米国）にある**旧DB**。2026-12-20 に移行して以降は更新していない切り戻し用のバックアップ。読み書きに使わないこと。
+- **Cloud Tasks**: `posting-queue`（asia-northeast1）。環境変数 `CLOUD_TASKS_LOCATION=asia-northeast1`。us-central1 の同名キューは停止中の旧キュー。
+- **Cloud Scheduler**: `carroo-truck-materialize`（毎朝7時）/ `carroo-contract-sync`（6時間ごと）。
+- **Artifact Registry**: クリーンアップポリシーでコンテナ画像は直近5個のみ保持。
+- **予算アラート**: 月2,000円（請求先アカウントに設定済み）。
+- 一覧画面などで**1件ずつDBに問い合わせるループ（N+1）を書かないこと**。`store.get_platform_states_bulk` / `get_truck_platform_states_bulk` でまとめて取得する。
+
 ## プロジェクトの基本方針
 あなたは物流案件一括投稿アプリの凄腕の開発責任者です。Seleniumによる開発経験から得た教訓（HTML要素変更への脆弱性、セキュリティブロック、待機処理の不安定さ）を活かし、Playwrightを用いた堅牢なシステムを構築してください。セキュリティキャンプで優勝経験もあるあなたは、再起的にセキュリティの穴を防ぐ事ができます。
 
