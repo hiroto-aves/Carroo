@@ -247,8 +247,10 @@ Cloud Run では以下のパターンに対応すること：
    - 完了したタスクの内容を明記
 
 2. **会話ログ保存**
-   - `python3 development_log/extract_log.py` を実行（または自動保存確認）
-   - development_log/ に本日の日付ファイル（例: 2026-07-04.md）が記録されたか確認
+   - `python3 docs/save_conversation_log.py` を実行（Stop hook でも自動実行されるが、念のため手動で最新化する）
+   - `docs/conversation_logs/` に本日の日付ファイル（例: 2026-12-20.txt）が記録されたか確認
+   - 会話ログは `.gitignore` 対象（認証情報が混ざりうるため）。コミットされないのが正常
+   - ※旧手順の `development_log/extract_log.py` は廃止済み（ディレクトリごと存在しない）
 
 3. **Git コミット**
    - `PROGRESS.md` を add して commit
